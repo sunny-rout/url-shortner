@@ -1,23 +1,88 @@
 package main
 
 import (
-	"encoding/json"
+	"context"
+	"log"
 	"net/http"
-	"strings"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
 
+	"github.com/gin-gonic/gin"
+	"github.com/joho/godotenv"
+	"github.com/sunny-rout/url-shortner/go/config"
+	"github.com/sunny-rout/url-shortner/go/handlers"
 	"github.com/sunny-rout/url-shortner/go/store"
-	"github.com/sunny-rout/url-shortner/go/utils"
 )
-
-var db = store.NewMemoryStore()
 
 func main() {
 
-	http.HandleFunc("/shorten", shortenHandler)
-	http.HandleFunc("/", redirectHandler)
-	http.ListenAndServe(":8080", nil)
+	// 1. Load config from environment
+
+	godotenv.Load() // ignore error if .env not found, we can still read from actual env vars
+	cfg := config.Load()
+
+	// Initialize database
+	db, err := store.NewPostgresStore(cfg)
+	if err != nil {
+		log.Fatalf("❌ Could not initialize database: %v", err)
+	}
+	defer db.Close()
+
+	// Wire up handlers
+	handler := handlers.NewHandler(db)
+
+	r := gin.Default()
+
+	api := r.Group("/api/v1")
+	{
+		api.POST("/shorten", handler.ShortenURL)
+		api.GET("/state/:code", handler.GetStats)
+		//api.DELETE("/urls/:code", handler.DeleteUrl)
+	}
+
+	// Redirect route
+	r.GET("/:code", handler.RedirectURL)
+
+	srv := &http.Server{
+		Addr:    ":8080",
+		Handler: r,
+	}
+
+	// Start server in background
+	go func() {
+		log.Printf("🚀 Server running on :8080")
+		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+			log.Fatalf("❌ Server error: %v", err)
+		}
+	}()
+
+	// Block until CTRL+C or docker stop
+	quit := make(chan os.Signal, 1)
+	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
+	<-quit
+
+	log.Println("⏳ Shutting down...")
+
+	// Step 1: Stop accepting new HTTP requests (10s grace period)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := srv.Shutdown(ctx); err != nil {
+		log.Printf("⚠️  HTTP shutdown error: %v", err)
+	}
+	log.Println("✅ HTTP server stopped")
+
+	// Step 2: NOW close DB — after all requests are done
+	if err := db.Close(); err != nil {
+		log.Printf("⚠️  DB close error: %v", err)
+	}
+	log.Println("✅ Database connection closed")
+
+	log.Println("👋 Shutdown complete")
 }
 
+/*
 func shortenHandler(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		URL string `json:"url"`
@@ -41,3 +106,4 @@ func redirectHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	http.NotFound(w, r)
 }
+*/
