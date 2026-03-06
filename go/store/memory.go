@@ -1,6 +1,9 @@
 package store
 
-import "sync"
+import (
+	"errors"
+	"sync"
+)
 
 type MemoryStore struct {
 	mu   sync.RWMutex
@@ -24,4 +27,16 @@ func (s *MemoryStore) Get(shortCode string) (string, bool) {
 	defer s.mu.RUnlock()
 	url, ok := s.data[shortCode]
 	return url, ok
+}
+
+func (s *MemoryStore) Delete(code string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if _, exists := s.data[code]; !exists {
+		return errors.New("url not found")
+	}
+
+	delete(s.data, code) // built-in Go map delete
+	return nil
 }

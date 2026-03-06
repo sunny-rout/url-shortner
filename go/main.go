@@ -11,6 +11,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/joho/godotenv"
+	"github.com/sunny-rout/url-shortner/go/cache"
 	"github.com/sunny-rout/url-shortner/go/config"
 	"github.com/sunny-rout/url-shortner/go/handlers"
 	"github.com/sunny-rout/url-shortner/go/store"
@@ -23,15 +24,24 @@ func main() {
 	godotenv.Load() // ignore error if .env not found, we can still read from actual env vars
 	cfg := config.Load()
 
-	// Initialize database
+	// 2. Initialize database connection pool
 	db, err := store.NewPostgresStore(cfg)
 	if err != nil {
 		log.Fatalf("❌ Could not initialize database: %v", err)
 	}
-	defer db.Close()
 
-	// Wire up handlers
-	handler := handlers.NewHandler(db)
+	// ── Redis cache ───────────────────────────────────────────
+	redisCache, err := cache.NewRedisCache(cfg)
+	if err != nil {
+		// ⚠️ Redis failure should NOT crash the app
+		// Log the warning and continue — app works without cache,
+		// just slower (every request hits the DB)
+		log.Printf("⚠️  Redis unavailable, running without cache: %v", err)
+		redisCache = nil
+	}
+
+	// ── Wire handlers
+	handler := handlers.NewHandler(db, redisCache, cfg.BaseURL)
 
 	r := gin.Default()
 
@@ -39,11 +49,14 @@ func main() {
 	{
 		api.POST("/shorten", handler.ShortenURL)
 		api.GET("/state/:code", handler.GetStats)
-		//api.DELETE("/urls/:code", handler.DeleteUrl)
+		api.DELETE("/urls/:code", handler.DeleteURL)
 	}
 
 	// Redirect route
 	r.GET("/:code", handler.RedirectURL)
+
+	// Redirect route
+	r.GET("/health", handler.HealthCheck)
 
 	srv := &http.Server{
 		Addr:    ":8080",
