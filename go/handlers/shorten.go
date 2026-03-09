@@ -3,21 +3,23 @@ package handlers
 import (
 	"context"
 	"errors"
-	"log"
 	"net/http"
 	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/sunny-rout/url-shortner/go/cache"
+	"github.com/sunny-rout/url-shortner/go/observability"
 	"github.com/sunny-rout/url-shortner/go/store"
 	"github.com/sunny-rout/url-shortner/go/utils"
+	"go.uber.org/zap"
 )
 
-func NewHandler(s store.URLStorer, c *cache.RedisCache, baseURL string) *Handler {
+func NewHandler(s store.URLStorer, c *cache.RedisCache, baseURL string, logger *zap.Logger) *Handler {
 	return &Handler{
 		Store:   s,
 		Cache:   c,
 		BaseURL: baseURL,
+		Logger:  logger.With(zap.String("component", "handler_shorten")),
 	}
 }
 
@@ -67,10 +69,14 @@ func (h *Handler) ShortenURL(c *gin.Context) {
 	// 4. Save to store
 	if err := h.Store.Save(code, req.URL, ttl, alias); err != nil {
 		// Handle duplicate alias gracefully
-		log.Printf("⚠️  Saving failed for %s: %v", code, err)
+		h.Logger.Error("Saving failed",
+			zap.String("url", req.URL),
+			zap.Error(err))
 		c.JSON(http.StatusConflict, gin.H{"error": "alias already taken"})
 		return
 	}
+
+	observability.URLsShortened.Inc() // ← track every shorten
 
 	// 5. Respond
 	c.JSON(http.StatusCreated, ShortenResponse{
@@ -111,21 +117,27 @@ func (h *Handler) RedirectURL(c *gin.Context) {
 	// ── Step 1: Check Redis cache ─────────────────────────────
 	if originalURL, err := h.cacheGet(ctx, cacheKey); err == nil {
 		// Cache HIT — redirect immediately, zero DB calls
-		log.Printf("✅ Cache HIT for code: %s", code)
+		h.Logger.Debug("Cache HIT", // ← was log.Printf
+			zap.String("code", code),
+		)
+		observability.CacheHits.Inc()
 		go func() { _ = h.Store.IncrementClicks(code) }()
 		c.Redirect(http.StatusMovedPermanently, originalURL)
 		return
 	}
 
+	observability.CacheMisses.Inc()
 	// ── Step 2: Cache MISS — query PostgreSQL ─────────────────
 	// Real Redis error (not just a miss) — log but don't fail
 	// App must still work even if Redis is down
 
-	log.Printf("📦 Cache MISS for code: %s — querying DB", code)
+	h.Logger.Debug("Cache MISS — querying DB", // ← was log.Printf
+		zap.String("code", code),
+	)
 
 	url, err := h.Store.Get(code)
 	if err != nil {
-		log.Printf("Redirect error: %v", err)
+		h.Logger.Error("Redirect error", zap.Error(err))
 		c.JSON(http.StatusNotFound, gin.H{"error": "link not found or expired"})
 		return
 	}
@@ -150,6 +162,7 @@ func (h *Handler) RedirectURL(c *gin.Context) {
 	// ── Step 4: Async click increment ─────────────────────────
 	go func() { _ = h.Store.IncrementClicks(code) }()
 
+	observability.RedirectsServed.Inc()
 	c.Redirect(http.StatusMovedPermanently, url.OriginalURL)
 }
 
@@ -198,7 +211,10 @@ func (h *Handler) cacheGet(ctx context.Context, key string) (string, error) {
 	if err != nil {
 		if !errors.Is(err, cache.ErrCacheMiss) {
 			// Real Redis error — log it but don't fail the request
-			log.Printf("⚠️  Redis GET error (falling back to DB): %v", err)
+			h.Logger.Warn("Redis GET error, falling back to DB",
+				zap.String("key", key),
+				zap.Error(err),
+			)
 		}
 		return "", cache.ErrCacheMiss // always fall through to DB
 	}
@@ -217,7 +233,10 @@ func (h *Handler) cacheSet(key, value string, ttl time.Duration) {
 
 		if err := h.Cache.Set(cacheCtx, key, value, ttl); err != nil {
 			// Log but never crash — cache is optional infrastructure
-			log.Printf("⚠️  Redis SET error (non-fatal): %v", err)
+			h.Logger.Warn("Redis SET error (non-fatal)",
+				zap.String("key", key),
+				zap.Error(err),
+			)
 		}
 	}()
 }
@@ -233,6 +252,9 @@ func (h *Handler) cacheDelete(key string) {
 
 	if err := h.Cache.Delete(ctx, key); err != nil {
 		// Log but don't fail — DB delete already succeeded
-		log.Printf("⚠️  Redis DELETE error (non-fatal): %v", err)
+		h.Logger.Warn("Redis DELETE error (non-fatal)",
+			zap.String("key", key),
+			zap.Error(err),
+		)
 	}
 }

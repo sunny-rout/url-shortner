@@ -4,23 +4,24 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log"
 	"time"
 
 	"github.com/go-redis/redis/v8"
 	"github.com/sunny-rout/url-shortner/go/config"
+	"go.uber.org/zap"
 )
 
 var ErrCacheMiss = errors.New("cache miss")
-
+var Logger = zap.NewNop() // default no-op logger, will be overridden in main.go
 // RedisCache wraps the go-redis client.
 // All methods accept a context — critical for timeouts and cancellation.
 type RedisCache struct {
 	client *redis.Client
 	cfg    *redis.Options // kept for logging/debug
+	logger *zap.Logger
 }
 
-func NewCache(cfg *config.Config) *RedisCache {
+func NewCache(cfg *config.Config, logger *zap.Logger) *RedisCache {
 	opts := &redis.Options{
 		Addr:     cfg.RedisAddr,
 		Password: cfg.RedisPassword,
@@ -50,12 +51,15 @@ func NewCache(cfg *config.Config) *RedisCache {
 	if err := client.Ping(ctx).Err(); err != nil {
 		// Redis is down at startup — log warning, keep the client
 		// It will reconnect automatically when Redis comes back up
-		log.Printf("⚠️  Redis not reachable at startup (will reconnect automatically): %v", err)
+		logger.Warn("⚠️  Redis not reachable at startup, will reconnect automatically",
+			zap.Error(err),
+			zap.String("addr", cfg.RedisAddr),
+		)
 	} else {
-		log.Println("✅ Redis connected")
+		logger.Info("✅ Redis connected", zap.String("addr", cfg.RedisAddr))
 	}
 
-	return &RedisCache{client: client, cfg: opts}
+	return &RedisCache{client: client, cfg: opts, logger: logger.With(zap.String("component", "redis_cache"))}
 }
 
 // ── Set ───────────────────────────────────────────────────────
@@ -96,7 +100,7 @@ func (r *RedisCache) Ping(ctx context.Context) error {
 // ── Close ─────────────────────────────────────────────────────
 
 func (r *RedisCache) Close() error {
-	log.Println("🔌 Closing Redis connection...")
+	r.logger.Info("🔌 Closing Redis connection...")
 	return r.client.Close()
 }
 

@@ -11,12 +11,15 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/joho/godotenv"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"github.com/sunny-rout/url-shortner/go/auth"
 	"github.com/sunny-rout/url-shortner/go/cache"
 	"github.com/sunny-rout/url-shortner/go/config"
 	"github.com/sunny-rout/url-shortner/go/handlers"
 	"github.com/sunny-rout/url-shortner/go/middleware"
+	"github.com/sunny-rout/url-shortner/go/observability"
 	"github.com/sunny-rout/url-shortner/go/store"
+	"go.uber.org/zap"
 )
 
 func main() {
@@ -26,10 +29,17 @@ func main() {
 	_ = godotenv.Load() // ignore error if .env not found, we can still read from actual env vars
 	cfg := config.Load()
 
+	// ── 1. Logger — must be first, everything else uses it
+	if err := observability.InitLogger(os.Getenv("ENV")); err != nil {
+		log.Fatalf("❌ Logger init failed: %v", err)
+	}
+	defer observability.Sync() // flush logs on shutdown
+	logger := observability.Log
+
 	// 2. Initialize database connection pool
 	db, err := store.NewDB(cfg)
 	if err != nil {
-		log.Fatalf("❌ Could not initialize database: %v", err)
+		logger.Fatal("❌ Could not initialize database", zap.Error(err))
 	}
 
 	// ── Pass same *DB to every store — they share one pool
@@ -38,7 +48,7 @@ func main() {
 	userStore := store.NewUserStore(db)
 
 	// ── Redis cache ───────────────────────────────────────────
-	redisCache := cache.NewCache(cfg)
+	redisCache := cache.NewCache(cfg, logger)
 
 	// Auth
 	jwtManager := auth.NewJWTManager(
@@ -49,13 +59,15 @@ func main() {
 	)
 
 	// ── Wire handlers
-	handler := handlers.NewHandler(urlStore, redisCache, cfg.BaseURL)
+	handler := handlers.NewHandler(urlStore, redisCache, cfg.BaseURL, logger)
 	authHandler := handlers.NewAuthHandler(userStore, jwtManager, cfg.JWTRefreshTTL)
 
 	r := gin.New() // gin.New() instead of gin.Default() — we add our own middleware
 	//r := gin.Default()
-	r.Use(gin.Logger())
+	//r.Use(gin.Logger())
 	r.Use(gin.Recovery())
+	r.Use(middleware.RequestLogger(logger)) // structured request logging
+	r.Use(middleware.MetricsMiddleware())
 
 	// URL routes — protected
 	api := r.Group("/api/v1")
@@ -81,6 +93,9 @@ func main() {
 	// Redirect route
 	r.GET("/health", handler.HealthCheck)
 
+	// Prometheus metrics endpoint
+	r.GET("/metrics", gin.WrapH(promhttp.Handler()))
+
 	// ── 8. Server
 	srv := &http.Server{
 		Addr:         ":" + cfg.Port,
@@ -92,41 +107,41 @@ func main() {
 
 	// Start server in background
 	go func() {
-		log.Printf("🚀 Server running on :8080")
+		logger.Info("🚀 Server running on", zap.String("url", cfg.BaseURL))
 		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-			log.Fatalf("❌ Server error: %v", err)
+			logger.Fatal("❌ Server error", zap.Error(err))
 		}
 	}()
 
 	// Block until CTRL+C or docker stop
 	quit := make(chan os.Signal, 1)
 	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
-	<-quit
+	sig := <-quit
 
-	log.Println("⏳ Shutting down...")
+	logger.Info("⏳ Shutting down...", zap.String("signal", sig.String()))
 
 	// Step 1: Stop accepting new HTTP requests (10s grace period)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	if err := srv.Shutdown(ctx); err != nil {
-		log.Printf("⚠️  HTTP shutdown error: %v", err)
+		logger.Warn("⚠️  HTTP shutdown error", zap.Error(err))
 	}
-	log.Println("✅ HTTP server stopped")
+	logger.Info("✅ HTTP server stopped")
 
 	if redisCache != nil {
 		if err := redisCache.Close(); err != nil {
-			log.Printf("⚠️  Redis close error: %v", err)
+			logger.Warn("⚠️  Redis close error", zap.Error(err))
 		}
-		log.Println("✅ Redis closed")
+		logger.Info("✅ Redis closed")
 	}
 
 	// Step 2: NOW close DB — after all requests are done
 	if err := db.Close(); err != nil {
-		log.Printf("⚠️  DB close error: %v", err)
+		logger.Warn("⚠️  DB close error", zap.Error(err))
 	}
-	log.Println("✅ Database connection closed")
+	logger.Info("✅ Database connection closed")
 
-	log.Println("👋 Shutdown complete")
+	logger.Info("👋 Shutdown complete")
 }
 
 /*
