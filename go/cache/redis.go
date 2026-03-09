@@ -4,43 +4,58 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"github.com/go-redis/redis/v8"
-	"github.com/sunny-rout/url-shortner/go/config"
 	"log"
 	"time"
+
+	"github.com/go-redis/redis/v8"
+	"github.com/sunny-rout/url-shortner/go/config"
 )
+
+var ErrCacheMiss = errors.New("cache miss")
 
 // RedisCache wraps the go-redis client.
 // All methods accept a context — critical for timeouts and cancellation.
 type RedisCache struct {
 	client *redis.Client
+	cfg    *redis.Options // kept for logging/debug
 }
 
-func NewRedisCache(cfg *config.Config) (*RedisCache, error) {
-	client := redis.NewClient(&redis.Options{
-		Addr:     cfg.RedisAddr,     // e.g. "localhost:6379"
-		Password: cfg.RedisPassword, // "" means no password
-		DB:       cfg.RedisDB,       // 0 is the default DB
-	})
+func NewCache(cfg *config.Config) *RedisCache {
+	opts := &redis.Options{
+		Addr:     cfg.RedisAddr,
+		Password: cfg.RedisPassword,
+		DB:       cfg.RedisDB,
+
+		// Retry config — go-redis retries automatically on failure
+		MaxRetries:      3,
+		MinRetryBackoff: 100 * time.Millisecond,
+		MaxRetryBackoff: 1 * time.Second,
+
+		// Timeout config
+		DialTimeout:  3 * time.Second,
+		ReadTimeout:  2 * time.Second,
+		WriteTimeout: 2 * time.Second,
+
+		// Pool config — reuses connections efficiently
+		PoolSize:    10,
+		PoolTimeout: 3 * time.Second,
+	}
+
+	client := redis.NewClient(opts)
 
 	// Verify connection is alive at startup
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 
 	if err := client.Ping(ctx).Err(); err != nil {
-		return nil, fmt.Errorf("redis ping failed: %w", err)
+		// Redis is down at startup — log warning, keep the client
+		// It will reconnect automatically when Redis comes back up
+		log.Printf("⚠️  Redis not reachable at startup (will reconnect automatically): %v", err)
+	} else {
+		log.Println("✅ Redis connected")
 	}
 
-	log.Println("✅ Redis connected")
-	return &RedisCache{client: client}, nil
-}
-
-func NewCache() *redis.Client {
-	return redis.NewClient(&redis.Options{
-		Addr:     "localhost:6379",
-		Password: "", // no password set
-		DB:       0,  // use default DB
-	})
+	return &RedisCache{client: client, cfg: opts}
 }
 
 // ── Set ───────────────────────────────────────────────────────
@@ -53,8 +68,6 @@ func (r *RedisCache) Set(ctx context.Context, key, value string, ttl time.Durati
 
 // ── Get ───────────────────────────────────────────────────────
 // Returns the value, or ErrCacheMiss if key doesn't exist.
-
-var ErrCacheMiss = errors.New("cache miss")
 
 func (r *RedisCache) Get(ctx context.Context, key string) (string, error) {
 	val, err := r.client.Get(ctx, key).Result()
