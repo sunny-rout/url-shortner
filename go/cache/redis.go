@@ -104,6 +104,8 @@ func (r *RedisCache) Close() error {
 	return r.client.Close()
 }
 
+var _ Cacher = (*RedisCache)(nil)
+
 /*
 func (h *Handler) RedirectURL(c *gin.Context) {
 	code := c.Param("code")

@@ -60,7 +60,7 @@ func Load() *Config {
 		RedisAddr:        getEnv("REDIS_ADDR", "localhost:6379"),
 		RedisPassword:    getEnv("REDIS_PASSWORD", ""),
 		RedisDB:          getEnvInt("REDIS_DB", 0),
-		BaseURL:          getEnv("BASE_URL", "http://localhost:8080"),
+		BaseURL:          getEnv("BASE_URL", "https://localhost:8080"),
 		JWTAccessSecret:  getEnv("JWT_ACCESS_SECRET", "change-me-in-production"),
 		JWTRefreshSecret: getEnv("JWT_REFRESH_SECRET", "change-me-in-production-2"),
 		JWTAccessTTL:     getEnvDuration("JWT_ACCESS_TTL", 15*time.Minute),

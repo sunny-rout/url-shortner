@@ -110,3 +110,5 @@ func hashToken(token string) string {
 	hash := sha256.Sum256([]byte(token))
 	return fmt.Sprintf("%x", hash)
 }
+
+var _ UserStorer = (*UserStore)(nil)

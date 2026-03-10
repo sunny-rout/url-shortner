@@ -9,7 +9,7 @@ import (
 	"github.com/sunny-rout/url-shortner/go/store"
 )
 
-func NewAuthHandler(us *store.UserStore, jwt *auth.JWTManager, refreshTTL time.Duration) *AuthHandler {
+func NewAuthHandler(us store.UserStorer, jwt *auth.JWTManager, refreshTTL time.Duration) *AuthHandler {
 	return &AuthHandler{
 		UserStore:  us,
 		JWTManager: jwt,
