@@ -11,9 +11,11 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/joho/godotenv"
+	"github.com/sunny-rout/url-shortner/go/auth"
 	"github.com/sunny-rout/url-shortner/go/cache"
 	"github.com/sunny-rout/url-shortner/go/config"
 	"github.com/sunny-rout/url-shortner/go/handlers"
+	"github.com/sunny-rout/url-shortner/go/middleware"
 	"github.com/sunny-rout/url-shortner/go/store"
 )
 
@@ -21,35 +23,56 @@ func main() {
 
 	// 1. Load config from environment
 
-	godotenv.Load() // ignore error if .env not found, we can still read from actual env vars
+	_ = godotenv.Load() // ignore error if .env not found, we can still read from actual env vars
 	cfg := config.Load()
 
 	// 2. Initialize database connection pool
-	db, err := store.NewPostgresStore(cfg)
+	db, err := store.NewDB(cfg)
 	if err != nil {
 		log.Fatalf("❌ Could not initialize database: %v", err)
 	}
 
+	// ── Pass same *DB to every store — they share one pool
+	var urlStore store.URLStorer
+	urlStore = store.NewURLStore(db)
+	userStore := store.NewUserStore(db)
+
 	// ── Redis cache ───────────────────────────────────────────
-	redisCache, err := cache.NewRedisCache(cfg)
-	if err != nil {
-		// ⚠️ Redis failure should NOT crash the app
-		// Log the warning and continue — app works without cache,
-		// just slower (every request hits the DB)
-		log.Printf("⚠️  Redis unavailable, running without cache: %v", err)
-		redisCache = nil
-	}
+	redisCache := cache.NewCache(cfg)
+
+	// Auth
+	jwtManager := auth.NewJWTManager(
+		cfg.JWTAccessSecret,
+		cfg.JWTRefreshSecret,
+		cfg.JWTAccessTTL,
+		cfg.JWTRefreshTTL,
+	)
 
 	// ── Wire handlers
-	handler := handlers.NewHandler(db, redisCache, cfg.BaseURL)
+	handler := handlers.NewHandler(urlStore, redisCache, cfg.BaseURL)
+	authHandler := handlers.NewAuthHandler(userStore, jwtManager, cfg.JWTRefreshTTL)
 
-	r := gin.Default()
+	r := gin.New() // gin.New() instead of gin.Default() — we add our own middleware
+	//r := gin.Default()
+	r.Use(gin.Logger())
+	r.Use(gin.Recovery())
 
+	// URL routes — protected
 	api := r.Group("/api/v1")
+	api.Use(middleware.RequireAuth(jwtManager))
 	{
 		api.POST("/shorten", handler.ShortenURL)
 		api.GET("/state/:code", handler.GetStats)
 		api.DELETE("/urls/:code", handler.DeleteURL)
+	}
+
+	// Auth routes — public
+	authRoutes := r.Group("/api/v1/auth")
+	{
+		authRoutes.POST("/register", authHandler.Register)
+		authRoutes.POST("/login", authHandler.Login)
+		authRoutes.POST("/refresh", authHandler.Refresh)
+		authRoutes.POST("/logout", authHandler.Logout)
 	}
 
 	// Redirect route
@@ -58,9 +81,13 @@ func main() {
 	// Redirect route
 	r.GET("/health", handler.HealthCheck)
 
+	// ── 8. Server
 	srv := &http.Server{
-		Addr:    ":8080",
-		Handler: r,
+		Addr:         ":" + cfg.Port,
+		Handler:      r,
+		ReadTimeout:  10 * time.Second,
+		WriteTimeout: 10 * time.Second,
+		IdleTimeout:  60 * time.Second,
 	}
 
 	// Start server in background
@@ -85,6 +112,13 @@ func main() {
 		log.Printf("⚠️  HTTP shutdown error: %v", err)
 	}
 	log.Println("✅ HTTP server stopped")
+
+	if redisCache != nil {
+		if err := redisCache.Close(); err != nil {
+			log.Printf("⚠️  Redis close error: %v", err)
+		}
+		log.Println("✅ Redis closed")
+	}
 
 	// Step 2: NOW close DB — after all requests are done
 	if err := db.Close(); err != nil {

@@ -13,16 +13,7 @@ import (
 	"github.com/sunny-rout/url-shortner/go/utils"
 )
 
-// Handler holds dependencies — store, cache, config, etc.
-// This is called "dependency injection" — we pass deps in,
-// not hardcode them. Makes testing easy.
-type Handler struct {
-	Store   store.URLStore    // interface, not a concrete type
-	Cache   *cache.RedisCache // ← add this
-	BaseURL string
-}
-
-func NewHandler(s store.URLStore, c *cache.RedisCache, baseURL string) *Handler {
+func NewHandler(s store.URLStorer, c *cache.RedisCache, baseURL string) *Handler {
 	return &Handler{
 		Store:   s,
 		Cache:   c,
@@ -53,9 +44,14 @@ func (h *Handler) ShortenURL(c *gin.Context) {
 	}
 
 	// 2. Decide the short code
-	code := utils.GenerateShortCode(req.URL)
+	alias := req.CustomAlias
+	var code string
+
 	if req.CustomAlias != "" {
-		code = req.CustomAlias // user wants e.g. /my-brand
+		code = alias // user wants e.g. /my-brand
+	} else {
+		alias = ""
+		code = utils.GenerateShortCode(req.URL)
 	}
 
 	// 3. Calculate expiry if TTL was provided
@@ -69,8 +65,9 @@ func (h *Handler) ShortenURL(c *gin.Context) {
 	}
 
 	// 4. Save to store
-	if err := h.Store.Save(code, req.URL, ttl); err != nil {
+	if err := h.Store.Save(code, req.URL, ttl, alias); err != nil {
 		// Handle duplicate alias gracefully
+		log.Printf("⚠️  Saving failed for %s: %v", code, err)
 		c.JSON(http.StatusConflict, gin.H{"error": "alias already taken"})
 		return
 	}
@@ -112,8 +109,7 @@ func (h *Handler) RedirectURL(c *gin.Context) {
 	cacheKey := "url:" + code
 
 	// ── Step 1: Check Redis cache ─────────────────────────────
-	originalURL, err := h.Cache.Get(ctx, cacheKey)
-	if err == nil {
+	if originalURL, err := h.cacheGet(ctx, cacheKey); err == nil {
 		// Cache HIT — redirect immediately, zero DB calls
 		log.Printf("✅ Cache HIT for code: %s", code)
 		go func() { _ = h.Store.IncrementClicks(code) }()
@@ -122,11 +118,8 @@ func (h *Handler) RedirectURL(c *gin.Context) {
 	}
 
 	// ── Step 2: Cache MISS — query PostgreSQL ─────────────────
-	if !errors.Is(err, cache.ErrCacheMiss) {
-		// Real Redis error (not just a miss) — log but don't fail
-		// App must still work even if Redis is down
-		log.Printf("⚠️  Redis error (falling back to DB): %v", err)
-	}
+	// Real Redis error (not just a miss) — log but don't fail
+	// App must still work even if Redis is down
 
 	log.Printf("📦 Cache MISS for code: %s — querying DB", code)
 
@@ -152,23 +145,16 @@ func (h *Handler) RedirectURL(c *gin.Context) {
 	}
 
 	// Non-blocking cache write — never delay the redirect
-	go func() {
-		cacheCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		defer cancel()
-		if err := h.Cache.Set(cacheCtx, cacheKey, url.OriginalURL, cacheTTL); err != nil {
-			log.Printf("⚠️  Failed to cache url: %v", err)
-		}
-	}()
+	h.cacheSet(cacheKey, url.OriginalURL, cacheTTL)
 
 	// ── Step 4: Async click increment ─────────────────────────
-	go h.Store.IncrementClicks(code)
+	go func() { _ = h.Store.IncrementClicks(code) }()
 
 	c.Redirect(http.StatusMovedPermanently, url.OriginalURL)
 }
 
 func (h *Handler) DeleteURL(c *gin.Context) {
 	code := c.Param("code")
-	ctx := c.Request.Context()
 
 	// 1. Delete from DB
 	if err := h.Store.Delete(code); err != nil {
@@ -177,10 +163,7 @@ func (h *Handler) DeleteURL(c *gin.Context) {
 	}
 
 	// 2. Evict from cache immediately ← critical
-	if err := h.Cache.Delete(ctx, "url:"+code); err != nil {
-		log.Printf("⚠️  Cache eviction failed for %s: %v", code, err)
-		// don't fail the request — DB is the source of truth
-	}
+	h.cacheDelete("url:" + code)
 
 	c.JSON(http.StatusOK, gin.H{"message": "deleted"})
 }
@@ -203,4 +186,53 @@ func (h *Handler) HealthCheck(c *gin.Context) {
 	}
 
 	c.JSON(statusCode, health)
+}
+
+// ── Helper: Cache GET with error handling ───────────────────
+func (h *Handler) cacheGet(ctx context.Context, key string) (string, error) {
+	if h.Cache == nil {
+		return "", cache.ErrCacheMiss // no cache — treat as miss, not error
+	}
+
+	val, err := h.Cache.Get(ctx, key)
+	if err != nil {
+		if !errors.Is(err, cache.ErrCacheMiss) {
+			// Real Redis error — log it but don't fail the request
+			log.Printf("⚠️  Redis GET error (falling back to DB): %v", err)
+		}
+		return "", cache.ErrCacheMiss // always fall through to DB
+	}
+	return val, nil
+}
+
+// ── Helper: Cache SET with error handling ───────────────────
+func (h *Handler) cacheSet(key, value string, ttl time.Duration) {
+	if h.Cache == nil {
+		return // no cache — skip silently
+	}
+
+	go func() {
+		cacheCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+
+		if err := h.Cache.Set(cacheCtx, key, value, ttl); err != nil {
+			// Log but never crash — cache is optional infrastructure
+			log.Printf("⚠️  Redis SET error (non-fatal): %v", err)
+		}
+	}()
+}
+
+// ── Helper: Cache DELETE with error handling ───────────────
+func (h *Handler) cacheDelete(key string) {
+	if h.Cache == nil {
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	if err := h.Cache.Delete(ctx, key); err != nil {
+		// Log but don't fail — DB delete already succeeded
+		log.Printf("⚠️  Redis DELETE error (non-fatal): %v", err)
+	}
 }

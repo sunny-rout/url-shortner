@@ -2,8 +2,8 @@ package store
 
 import "time"
 
-type URLStore interface {
-	Save(code, originalURL string, ttl *time.Duration) error
+type URLStorer interface {
+	Save(code, originalURL string, ttl *time.Duration, customAlias string) error
 	Get(code string) (*URL, error)
 	Delete(code string) error
 	IncrementClicks(code string) error
