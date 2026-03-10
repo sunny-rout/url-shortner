@@ -4,15 +4,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log"
 	"time"
 
 	"database/sql"
+
 	_ "github.com/lib/pq"
 )
 
-type URLStore struct { 
-	db *DB 
+type URLStore struct {
+	db *DB
 }
 
 func NewURLStore(db *DB) *URLStore {
@@ -74,7 +74,6 @@ func (s *URLStore) Close() error {
 	if s.db == nil {
 		return nil
 	}
-	log.Println("🔌 Closing database connection pool...")
 	return s.db.Close()
 }
 
