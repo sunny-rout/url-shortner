@@ -61,8 +61,14 @@ func main() {
 	)
 
 	// ── Wire handlers
-	handler := handlers.NewHandler(urlStore, redisCache, cfg.BaseURL, logger)
+	urlHandler := handlers.NewHandler(urlStore, redisCache, cfg.BaseURL, logger)
 	authHandler := handlers.NewAuthHandler(userStore, jwtManager, cfg.JWTRefreshTTL)
+
+	// Create limiters — one per route group
+	ipStrictLimiter   := middleware.NewStrictLimiter()   // POST /shorten
+	ipStandardLimiter := middleware.NewStandardLimiter() // general API
+	ipLenientLimiter  := middleware.NewLenientLimiter()  // GET redirects
+	userLimiter       := middleware.NewUserRateLimiter(5, 10) // per user after auth
 
 	r := gin.New() // gin.New() instead of gin.Default() — we add our own middleware
 	//r := gin.Default()
@@ -73,15 +79,18 @@ func main() {
 
 	// URL routes — protected
 	api := r.Group("/api/v1")
+	api.Use(ipStandardLimiter.Middleware())
 	api.Use(middleware.RequireAuth(jwtManager))
+	api.Use(userLimiter.Middleware())
 	{
-		api.POST("/shorten", handler.ShortenURL)
-		api.GET("/state/:code", handler.GetStats)
-		api.DELETE("/urls/:code", handler.DeleteURL)
+		api.POST("/shorten", urlHandler.ShortenURL)
+		api.GET("/state/:code", urlHandler.GetStats)
+		api.DELETE("/urls/:code", urlHandler.DeleteURL)
 	}
 
 	// Auth routes — public
 	authRoutes := r.Group("/api/v1/auth")
+	authRoutes.Use(ipStrictLimiter.Middleware())
 	{
 		authRoutes.POST("/register", authHandler.Register)
 		authRoutes.POST("/login", authHandler.Login)
@@ -90,10 +99,10 @@ func main() {
 	}
 
 	// Redirect route
-	r.GET("/:code", handler.RedirectURL)
+	r.GET("/:code", ipLenientLimiter.Middleware(), urlHandler.RedirectURL)
 
 	// Redirect route
-	r.GET("/health", handler.HealthCheck)
+	r.GET("/health", urlHandler.HealthCheck)
 
 	// Prometheus metrics endpoint
 	r.GET("/metrics", gin.WrapH(promhttp.Handler()))
