@@ -14,7 +14,7 @@ import (
 	"go.uber.org/zap"
 )
 
-func NewHandler(s store.URLStorer, c *cache.RedisCache, baseURL string, logger *zap.Logger) *Handler {
+func NewHandler(s store.URLStorer, c cache.Cacher, baseURL string, logger *zap.Logger) *Handler {
 	return &Handler{
 		Store:   s,
 		Cache:   c,

@@ -45,10 +45,12 @@ func main() {
 	// ── Pass same *DB to every store — they share one pool
 	var urlStore store.URLStorer
 	urlStore = store.NewURLStore(db)
-	userStore := store.NewUserStore(db)
+	var userStore store.UserStorer
+	userStore = store.NewUserStore(db)
 
 	// ── Redis cache ───────────────────────────────────────────
-	redisCache := cache.NewCache(cfg, logger)
+	var redisCache cache.Cacher
+	redisCache = cache.NewCache(cfg, logger)
 
 	// Auth
 	jwtManager := auth.NewJWTManager(
