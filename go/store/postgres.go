@@ -1,7 +1,8 @@
 package store
 
 import (
-	"database/sql"
+	"context"
+	"errors"
 	"fmt"
 	"log"
 	"time"
@@ -11,20 +12,10 @@ import (
 	"github.com/sunny-rout/url-shortner/go/config"
 )
 
-type URL struct {
-	ID          int64          `db:"id"`
-	ShortCode   string         `db:"short_code"`
-	OriginalURL string         `db:"original_url"`
-	CustomAlias sql.NullString `db:"custom_alias"`
-	ExpiresAt   *time.Time     `db:"expires_at"`
-	ClickCount  int64          `db:"click_count"`
-	CreatedAt   time.Time      `db:"created_at"`
-}
-
 type PostgresStore struct{ db *sqlx.DB }
 
 func NewPostgresStore(cfg *config.Config) (*PostgresStore, error) {
-	db, err := connectWithRetry(cfg.DSN(), cfg.Retry_Attempts)
+	db, err := connectWithRetry(cfg.DSN(), cfg.RetryAttempts)
 	if err != nil {
 		return nil, fmt.Errorf("failed to connect to db: %w", err)
 	}
@@ -33,9 +24,9 @@ func NewPostgresStore(cfg *config.Config) (*PostgresStore, error) {
 	// MaxOpenConns: max simultaneous DB connections
 	// MaxIdleConns: connections kept alive when idle
 	// ConnMaxLifetime: recycle connections to avoid stale ones
-	db.SetMaxOpenConns(cfg.DB_MaxOpenConns)
-	db.SetMaxIdleConns(cfg.DB_MaxIdleConns)
-	db.SetConnMaxLifetime(time.Duration(cfg.DB_MaxLifetime) * time.Minute)
+	db.SetMaxOpenConns(cfg.DBMaxOpenConns)
+	db.SetMaxIdleConns(cfg.DBMaxIdleConns)
+	db.SetConnMaxLifetime(time.Duration(cfg.DBMaxLifetime) * time.Minute)
 
 	log.Println("✅ Database connected and pool configured")
 	return &PostgresStore{db: db}, err
@@ -94,6 +85,46 @@ func (s *PostgresStore) IncrementClicks(code string) error {
 	return err
 }
 
+// ── Ping ──────────────────────────────────────────────────────
+
+func (s *PostgresStore) Ping() error {
+	if s.db == nil {
+		return errors.New("db is nil")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	return s.db.PingContext(ctx)
+}
+
+// ── Close ─────────────────────────────────────────────────────
+// Called during graceful shutdown AFTER the HTTP server stops.
+// This ensures all in-flight DB queries finish before closing the pool.
+
 func (s *PostgresStore) Close() error {
+	if s.db == nil {
+		return nil
+	}
+	log.Println("🔌 Closing database connection pool...")
 	return s.db.Close()
+}
+
+func (s *PostgresStore) Delete(code string) error {
+	result, err := s.db.Exec(
+		`DELETE FROM urls WHERE short_code = $1`, code,
+	)
+	if err != nil {
+		return fmt.Errorf("db delete error: %w", err)
+	}
+
+	// Check if a row was actually deleted
+	// If rowsAffected = 0, the code didn't exist
+	rowsAffected, err := result.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("could not check rows affected: %w", err)
+	}
+	if rowsAffected == 0 {
+		return errors.New("url not found")
+	}
+
+	return nil
 }

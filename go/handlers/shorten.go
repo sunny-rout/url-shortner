@@ -1,11 +1,14 @@
 package handlers
 
 import (
+	"context"
+	"errors"
 	"log"
 	"net/http"
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/sunny-rout/url-shortner/go/cache"
 	"github.com/sunny-rout/url-shortner/go/store"
 	"github.com/sunny-rout/url-shortner/go/utils"
 )
@@ -14,11 +17,17 @@ import (
 // This is called "dependency injection" — we pass deps in,
 // not hardcode them. Makes testing easy.
 type Handler struct {
-	Store store.URLStore // interface, not a concrete type
+	Store   store.URLStore    // interface, not a concrete type
+	Cache   *cache.RedisCache // ← add this
+	BaseURL string
 }
 
-func NewHandler(s store.URLStore) *Handler {
-	return &Handler{Store: s}
+func NewHandler(s store.URLStore, c *cache.RedisCache, baseURL string) *Handler {
+	return &Handler{
+		Store:   s,
+		Cache:   c,
+		BaseURL: baseURL,
+	}
 }
 
 // ── POST /api/v1/shorten ──────────────────────────────────────
@@ -95,9 +104,31 @@ func (h *Handler) GetStats(c *gin.Context) {
 }
 
 // ── GET /:code (redirect) ─────────────────────────────────────
-
+// case-aside pattern
 func (h *Handler) RedirectURL(c *gin.Context) {
 	code := c.Param("code")
+
+	ctx := c.Request.Context()
+	cacheKey := "url:" + code
+
+	// ── Step 1: Check Redis cache ─────────────────────────────
+	originalURL, err := h.Cache.Get(ctx, cacheKey)
+	if err == nil {
+		// Cache HIT — redirect immediately, zero DB calls
+		log.Printf("✅ Cache HIT for code: %s", code)
+		go func() { _ = h.Store.IncrementClicks(code) }()
+		c.Redirect(http.StatusMovedPermanently, originalURL)
+		return
+	}
+
+	// ── Step 2: Cache MISS — query PostgreSQL ─────────────────
+	if !errors.Is(err, cache.ErrCacheMiss) {
+		// Real Redis error (not just a miss) — log but don't fail
+		// App must still work even if Redis is down
+		log.Printf("⚠️  Redis error (falling back to DB): %v", err)
+	}
+
+	log.Printf("📦 Cache MISS for code: %s — querying DB", code)
 
 	url, err := h.Store.Get(code)
 	if err != nil {
@@ -106,8 +137,70 @@ func (h *Handler) RedirectURL(c *gin.Context) {
 		return
 	}
 
-	// Async click tracking — doesn't block the redirect
+	// ── Step 3: Populate cache for next time ──────────────────
+	// Cache TTL logic:
+	//   - URL has expiry → cache only until it expires (don't serve stale)
+	//   - URL never expires → cache for 1 hour (hot URLs stay warm)
+	cacheTTL := 1 * time.Hour
+	if url.ExpiresAt != nil {
+		timeLeft := time.Until(*url.ExpiresAt)
+		if timeLeft <= 0 {
+			c.JSON(http.StatusNotFound, gin.H{"error": "link has expired"})
+			return
+		}
+		cacheTTL = timeLeft // cache exactly until expiry
+	}
+
+	// Non-blocking cache write — never delay the redirect
+	go func() {
+		cacheCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		if err := h.Cache.Set(cacheCtx, cacheKey, url.OriginalURL, cacheTTL); err != nil {
+			log.Printf("⚠️  Failed to cache url: %v", err)
+		}
+	}()
+
+	// ── Step 4: Async click increment ─────────────────────────
 	go h.Store.IncrementClicks(code)
 
 	c.Redirect(http.StatusMovedPermanently, url.OriginalURL)
+}
+
+func (h *Handler) DeleteURL(c *gin.Context) {
+	code := c.Param("code")
+	ctx := c.Request.Context()
+
+	// 1. Delete from DB
+	if err := h.Store.Delete(code); err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": "not found"})
+		return
+	}
+
+	// 2. Evict from cache immediately ← critical
+	if err := h.Cache.Delete(ctx, "url:"+code); err != nil {
+		log.Printf("⚠️  Cache eviction failed for %s: %v", code, err)
+		// don't fail the request — DB is the source of truth
+	}
+
+	c.JSON(http.StatusOK, gin.H{"message": "deleted"})
+}
+
+func (h *Handler) HealthCheck(c *gin.Context) {
+	ctx := c.Request.Context()
+	health := gin.H{"status": "ok", "db": "up", "cache": "up"}
+	statusCode := http.StatusOK
+
+	if err := h.Store.Ping(); err != nil {
+		health["status"] = "degraded"
+		health["db"] = "down"
+		statusCode = http.StatusServiceUnavailable
+	}
+
+	if h.Cache == nil {
+		health["cache"] = "disabled"
+	} else if err := h.Cache.Ping(ctx); err != nil {
+		health["cache"] = "down" // degraded but not fatal
+	}
+
+	c.JSON(statusCode, health)
 }

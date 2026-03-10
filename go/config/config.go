@@ -12,35 +12,48 @@ type Config struct {
 	Port string
 
 	// Database
-	DB_Host     string
-	DB_Port     string
-	DB_User     string
-	DB_Password string
-	DB_Name     string
-	DB_SSLMode  string
+	DBHost     string
+	DBPort     string
+	DBUser     string
+	DBPassword string
+	DBName     string
+	DBSSLMode  string
 
 	// Pool settings
-	DB_MaxOpenConns int
-	DB_MaxIdleConns int
-	DB_MaxLifetime  int // in minutes
+	DBMaxOpenConns int
+	DBMaxIdleConns int
+	DBMaxLifetime  int // in minutes
 
 	// Retry settings
-	Retry_Attempts int
+	RetryAttempts int
+
+	// Redis Cache
+	RedisAddr     string
+	RedisPassword string
+	RedisDB       int
+
+	// App
+	BaseURL string
+
 }
 
 func Load() *Config {
 	return &Config{
-		Port:            getEnv("PORT", "8080"),
-		DB_Host:         getEnv("DB_HOST", "localhost"),
-		DB_Port:         getEnv("DB_PORT", "5432"),
-		DB_User:         getEnv("DB_USER", "postgres"),
-		DB_Password:     getEnv("DB_PASSWORD", ""),
-		DB_Name:         getEnv("DB_NAME", "shortener"),
-		DB_SSLMode:      getEnv("DB_SSLMODE", "disable"),
-		DB_MaxOpenConns: getEnvInt("DB_MAX_OPEN_CONNS", 25),
-		DB_MaxIdleConns: getEnvInt("DB_MAX_IDLE_CONNS", 5),
-		Retry_Attempts:  getEnvInt("RETRY_ATTEMPTS", 5),
-		DB_MaxLifetime:  getEnvInt("DB_MAX_LIFETIME", 30),
+		Port:            	getEnv("PORT", "8080"),
+		DBHost:         	getEnv("DB_HOST", "localhost"),
+		DBPort:         	getEnv("DB_PORT", "5432"),
+		DBUser:         	getEnv("DB_USER", "postgres"),
+		DBPassword:     	getEnv("DB_PASSWORD", ""),
+		DBName:         	getEnv("DB_NAME", "shortener"),
+		DBSSLMode:      	getEnv("DB_SSLMODE", "disable"),
+		DBMaxOpenConns: 	getEnvInt("DB_MAX_OPEN_CONNS", 25),
+		DBMaxIdleConns: 	getEnvInt("DB_MAX_IDLE_CONNS", 5),
+		RetryAttempts:  	getEnvInt("RETRY_ATTEMPTS", 5),
+		DBMaxLifetime:  	getEnvInt("DB_MAX_LIFETIME", 30),
+		RedisAddr:      	getEnv("REDIS_ADDR", "localhost:6379"),
+		RedisPassword: 	getEnv("REDIS_PASSWORD", ""),
+		RedisDB: 			getEnvInt("REDIS_DB", 0),
+		BaseURL:        getEnv("BASE_URL", "http://localhost:8080"),
 	}
 }
 
@@ -48,7 +61,7 @@ func Load() *Config {
 func (c *Config) DSN() string {
 	return fmt.Sprintf(
 		"host=%s port=%s user=%s password=%s dbname=%s sslmode=%s",
-		c.DB_Host, c.DB_Port, c.DB_User, c.DB_Password, c.DB_Name, c.DB_SSLMode,
+		c.DBHost, c.DBPort, c.DBUser, c.DBPassword, c.DBName, c.DBSSLMode,
 	)
 }
 
