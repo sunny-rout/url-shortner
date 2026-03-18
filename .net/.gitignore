@@ -1,0 +1,5 @@
+**/.vs
+.env
+*.json
+obj/
+bin/
